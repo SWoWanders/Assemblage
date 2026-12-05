@@ -1,0 +1,9 @@
+{
+  "appId": "io.github.swowanders.assemblage",
+  "appName": "Assemblage",
+  "webDir": "www",
+  "backgroundColor": "#14110F",
+  "android": {
+    "allowMixedContent": false
+  }
+}

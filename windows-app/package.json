@@ -1,0 +1,22 @@
+{
+  "name": "assemblage",
+  "productName": "Assemblage",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Assemblage for Windows",
+  "author": "Steve's World of Wanders",
+  "main": "main.js",
+  "devDependencies": {
+    "electron": "latest",
+    "electron-builder": "latest"
+  },
+  "build": {
+    "appId": "io.github.swowanders.assemblage",
+    "productName": "Assemblage",
+    "files": ["main.js", "app.json", "icon.png"],
+    "extraResources": [{ "from": "www", "to": "www" }],
+    "directories": { "output": "dist" },
+    "win": { "target": [{ "target": "portable", "arch": ["x64"] }], "icon": "icon.png" },
+    "portable": { "artifactName": "${env.EXE_NAME}.exe" }
+  }
+}

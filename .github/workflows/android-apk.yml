@@ -1,0 +1,156 @@
+name: App builds
+
+# Every time the web app changes on main, builds the Android APK and the
+# Windows .exe and publishes both as a GitHub Release (newest = "Latest").
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk
+  cancel-in-progress: true
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    outputs:
+      signing: ${{ steps.sign.outputs.signing }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Android project
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+          VERSION_NAME: 1.0.${{ github.run_number }}
+        shell: bash
+        run: |
+          # Retries when a download server is busy (many apps building at once).
+          for attempt in 1 2 3; do
+            bash android-app/build.sh 2>&1 | tee build.log && exit 0
+            if [ $attempt -lt 3 ] && grep -qE "Too Many Requests|status code 429|status code 5[0-9][0-9]|Could not GET|Read timed out|Connection reset" build.log; then
+              echo "A download server was busy; trying again in $((attempt * 90)) seconds"
+              sleep $((attempt * 90))
+            else
+              exit 1
+            fi
+          done
+
+      - name: Show why the Android build failed
+        if: failure()
+        run: |
+          touch build.log
+          { grep -E "error:|FAILED|What went wrong|Exception|ERR!|^e: " build.log | head -15; tail -30 build.log; } \
+            | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }' | sed 's/^/::error title=Android build log::/'
+          echo
+
+      - name: Sign APK
+        id: sign
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          APP_NAME=$(node -p "require('./android-app/capacitor.config.json').appName.replace(/[^A-Za-z0-9]+/g,'-').replace(/^-|-$/g,'')")
+          mkdir -p out
+          OUT="out/$APP_NAME-${{ github.run_number }}.apk"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          UNSIGNED=android-app/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          "$BT/zipalign" -p -f 4 "$UNSIGNED" aligned.apk
+          if [ -n "${KEYSTORE_B64:-}" ] && [ -n "${KS_PASS:-}" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > release.jks
+            "$BT/apksigner" sign --ks release.jks --ks-pass env:KS_PASS --key-pass env:KS_PASS --out "$OUT" aligned.apk
+            echo "signing=permanent" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No ANDROID_KEYSTORE_B64 / ANDROID_KEYSTORE_PASSWORD secrets. Signing with a throwaway key: this APK installs fine, but the next build won't install over it (uninstall first). Add the secrets to fix."
+            keytool -genkeypair -keystore temp.jks -storepass temppass -keypass temppass -alias temp \
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Temporary"
+            "$BT/apksigner" sign --ks temp.jks --ks-pass pass:temppass --out "$OUT" aligned.apk
+            echo "signing=temporary" >> "$GITHUB_OUTPUT"
+          fi
+          "$BT/apksigner" verify "$OUT"
+          rm -f release.jks temp.jks aligned.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: out/*.apk
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Build Windows app
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          set -euo pipefail
+          node windows-app/prepare-web.js
+          cd windows-app
+          npm install --no-audit --no-fund
+          npm pkg set version=1.0.${{ github.run_number }}
+          export EXE_NAME="$(node -p "require('./app.json').name.replace(/[^A-Za-z0-9]+/g,'-').replace(/^-|-$/g,'')")-${{ github.run_number }}"
+          npx electron-builder --win portable --x64 --publish never 2>&1 | tee ../eb.log || {
+            echo "Retrying the Windows build once"; sleep 60
+            npx electron-builder --win portable --x64 --publish never 2>&1 | tee ../eb.log
+          }
+          ls -la dist
+
+      - name: Show why the Windows build failed
+        if: failure()
+        run: |
+          touch eb.log
+          tail -30 eb.log | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }' | sed 's/^/::error title=Windows build log::/'
+          echo
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: windows-app/dist/*.exe
+
+  release:
+    needs: [android, windows]
+    if: ${{ !cancelled() && (needs.android.result == 'success' || needs.windows.result == 'success') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          make_latest: true
+          files: out/*
+          body: |
+            Built from: ${{ github.event.head_commit.message || 'manual run' }}
+
+            **Android (.apk):** ${{ needs.android.result != 'success' && 'build failed this time' || (needs.android.outputs.signing == 'permanent' && 'tap it on your phone to install; installs over the previous version' || 'TEMPORARY key, so uninstall the old version before installing this one') }}
+            **Windows (.exe):** ${{ needs.windows.result != 'success' && 'build failed this time' || 'download and double-click to run; nothing to install. If Windows SmartScreen warns you, choose More info, then Run anyway.' }}

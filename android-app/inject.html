@@ -1,0 +1,37 @@
+<script>
+/* Android app build only: web-style downloads (a link with a download name and a
+   blob: or data: address) do nothing in an app, so stream them to the native side,
+   which saves them to Downloads (calendar files open in the calendar instead). */
+(function(){
+  var blobs = {}, make = URL.createObjectURL, click = HTMLAnchorElement.prototype.click, seq = 0;
+  URL.createObjectURL = function(o){ var u = make.apply(URL, arguments); if (o instanceof Blob) blobs[u] = o; return u; };
+  function blobFor(href){
+    if (blobs[href]) return Promise.resolve(blobs[href]);
+    if (/^data:/i.test(href)) return fetch(href).then(function(r){ return r.blob(); });
+    return null;
+  }
+  function save(a){
+    if (!window.AndroidFiles || !a.hasAttribute('download')) return false;
+    var p = blobFor(a.href || '');
+    if (!p) return false;
+    var name = a.getAttribute('download') || 'download';
+    p.then(function(b){
+      var id = 'f' + (++seq) + Date.now(), mime = (b.type || 'application/octet-stream').split(';')[0], CH = 1536 * 1024, off = 0;
+      window.AndroidFiles.begin(id);
+      (function next(){
+        if (off >= b.size) { window.AndroidFiles.finish(id, name, mime); return; }
+        var r = new FileReader();
+        r.onload = function(){ var s = String(r.result); window.AndroidFiles.append(id, s.slice(s.indexOf(',') + 1)); off += CH; setTimeout(next, 0); };
+        r.onerror = function(){ alert('Sorry, that file could not be saved.'); };
+        r.readAsDataURL(b.slice(off, off + CH));
+      })();
+    }).catch(function(){ alert('Sorry, that file could not be saved.'); });
+    return true;
+  }
+  HTMLAnchorElement.prototype.click = function(){ if (save(this)) return; return click.call(this); };
+  document.addEventListener('click', function(e){
+    var a = e.target && e.target.closest && e.target.closest('a[download]');
+    if (a && save(a)) e.preventDefault();
+  }, true);
+})();
+</script>
